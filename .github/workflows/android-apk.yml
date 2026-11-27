@@ -1,0 +1,98 @@
+                          ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+                      }
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      if (!am.canScheduleExactAlarms()) {
+                          try {
+                              startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+                          } catch (_: Exception) {
+                          }
+                      }
+                  }
+              }
+
+              private fun todayCalendars(): List<Pair<String, Calendar>> {
+                  val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
+                  return todayTimes.map { (name, hhmm) ->
+                      val cal = Calendar.getInstance()
+                      val d = sdf.parse(hhmm)
+                      val temp = Calendar.getInstance().apply { if (d != null) time = d }
+                      cal.set(Calendar.HOUR_OF_DAY, temp.get(Calendar.HOUR_OF_DAY))
+                      cal.set(Calendar.MINUTE, temp.get(Calendar.MINUTE))
+                      cal.set(Calendar.SECOND, 0)
+                      name to cal
+                  }
+              }
+
+              private fun getNextVakit(): Pair<String, Calendar> {
+                  val now = Calendar.getInstance()
+                  val list = todayCalendars()
+                  val next = list.firstOrNull { it.second.after(now) }
+                  return next ?: (list.first().first to (list.first().second.clone() as Calendar).apply {
+                      add(Calendar.DAY_OF_YEAR, 1)
+                  })
+              }
+
+              private fun scheduleNextAlarm() {
+                  if (!alarmEnabled) return
+                  val next = getNextVakit()
+                  scheduleExact(next.second.timeInMillis, next.first)
+              }
+
+              private fun scheduleExact(triggerAtMillis: Long, vakitName: String) {
+                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val intent = Intent(this, AlarmReceiver::class.java).apply {
+                      putExtra("VAKIT_ADI", vakitName)
+                  }
+                  val pi = PendingIntent.getBroadcast(
+                      this,
+                      2001,
+                      intent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  try {
+                      am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                  } catch (_: SecurityException) {
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                  }
+              }
+
+              private fun cancelAlarm() {
+                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val pi = PendingIntent.getBroadcast(
+                      this,
+                      2001,
+                      Intent(this, AlarmReceiver::class.java),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  am.cancel(pi)
+              }
+
+              private fun updateScreen() {
+                  binding.tvCity.text = "Şehir: $currentCity (Dokun değiştir)"
+                  val now = Calendar.getInstance()
+                  binding.tvTimesList.text = todayTimes.joinToString("\n") { (name, hhmm) ->
+                      "$name : $hhmm"
+                  }
+
+                  val next = getNextVakit()
+                  val diffSec = ((next.second.timeInMillis - now.timeInMillis) / 1000L).coerceAtLeast(0L)
+                  val h = diffSec / 3600
+                  val m = (diffSec % 3600) / 60
+                  val s = diffSec % 60
+
+                  binding.tvNextTitle.text = "Sıradaki Vakit: ${next.first}"
+                  binding.tvCountdown.text = String.format(Locale.getDefault(), "%02d:%02d:%02d", h, m, s)
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vakit-sayaci-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
