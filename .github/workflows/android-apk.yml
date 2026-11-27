@@ -1,0 +1,300 @@
+              )
+              private var currentCity = "Bursa"
+
+              private var todayTimes: List<Pair<String, String>> = defaultTimes()
+
+              private val ticker = object : Runnable {
+                  override fun run() {
+                      updateScreen()
+                      handler.postDelayed(this, 1000L)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  binding = ActivityMainBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+
+                  requestNeededPermissions()
+                  loadCachedTimes()
+                  updateScreen()
+                  scheduleNextAlarm()
+                  fetchDiyanetTimes()
+
+                  binding.tvCity.setOnClickListener {
+                      val cityNames = cities.keys.toTypedArray()
+                      AlertDialog.Builder(this)
+                          .setTitle("Şehir Seç (Diyanet)")
+                          .setItems(cityNames) { _, which ->
+                              currentCity = cityNames[which]
+                              todayTimes = defaultTimes()
+                              loadCachedTimes()
+                              updateScreen()
+                              scheduleNextAlarm()
+                              fetchDiyanetTimes()
+                          }
+                          .show()
+                  }
+
+                  binding.btnRefresh.setOnClickListener {
+                      fetchDiyanetTimes()
+                  }
+
+                  binding.btnToggleAlarm.setOnClickListener {
+                      alarmEnabled = !alarmEnabled
+                      binding.btnToggleAlarm.text = if (alarmEnabled) "Alarm: AÇIK" else "Alarm: KAPALI"
+                      if (alarmEnabled) scheduleNextAlarm() else cancelAlarm()
+                  }
+
+                  binding.btnTestAlarm.setOnClickListener {
+                      scheduleExact(System.currentTimeMillis() + 5000L, "Test")
+                      Toast.makeText(this, "Ekranı kilitleyin, 5 sn sonra çalacak", Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  handler.post(ticker)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  handler.removeCallbacks(ticker)
+              }
+
+              private fun defaultTimes(): List<Pair<String, String>> = listOf(
+                  "İmsak" to "05:55",
+                  "Güneş" to "07:22",
+                  "Öğle" to "12:25",
+                  "İkindi" to "14:55",
+                  "Akşam" to "17:20",
+                  "Yatsı" to "18:45"
+              )
+
+              private fun fetchDiyanetTimes() {
+                  val ilceId = cities[currentCity] ?: "9335"
+                  thread {
+                      try {
+                          val url = URL("https://ezanvakti.emushaf.net/vakitler/$ilceId")
+                          val conn = (url.openConnection() as HttpURLConnection).apply {
+                              requestMethod = "GET"
+                              setRequestProperty("Accept", "application/json")
+                              connectTimeout = 7000
+                              readTimeout = 7000
+                          }
+                          val code = conn.responseCode
+                          val body = if (code in 200..299) {
+                              conn.inputStream.bufferedReader().use { it.readText() }
+                          } else {
+                              ""
+                          }
+                          conn.disconnect()
+
+                          val parsedList = parseDiyanetPayload(body)
+                          if (parsedList != null && parsedList.size == 6) {
+                              saveCachedTimes(ilceId, parsedList)
+                              runOnUiThread {
+                                  todayTimes = parsedList
+                                  updateScreen()
+                                  scheduleNextAlarm()
+                                  Toast.makeText(this, "$currentCity vakitleri güncellendi", Toast.LENGTH_SHORT).show()
+                              }
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+              }
+
+              private fun parseDiyanetPayload(raw: String): List<Pair<String, String>>? {
+                  val trimmed = raw.trim()
+                  if (trimmed.isEmpty() || (!trimmed.startsWith("[") && !trimmed.startsWith("{"))) {
+                      return null
+                  }
+                  return try {
+                      val root = JSONTokener(trimmed).nextValue()
+                      val arr = when (root) {
+                          is JSONArray -> root
+                          is JSONObject -> root.optJSONArray("data") ?: root.optJSONArray("vakitler") ?: JSONArray()
+                          else -> return null
+                      }
+                      if (arr.length() == 0) return null
+
+                      val todayStr = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
+                          .format(Calendar.getInstance().time)
+
+                      var chosen: JSONObject? = null
+                      for (i in 0 until arr.length()) {
+                          val item = arr.optJSONObject(i) ?: continue
+                          if (item.optString("MiladiTarihKisa", "") == todayStr) {
+                              chosen = item
+                              break
+                          }
+                      }
+                      val obj = chosen ?: arr.optJSONObject(0) ?: return null
+
+                      val imsak = cleanHhMm(obj.optString("Imsak", "")) ?: return null
+                      val gunes = cleanHhMm(obj.optString("Gunes", "")) ?: return null
+                      val ogle = cleanHhMm(obj.optString("Ogle", "")) ?: return null
+                      val ikindi = cleanHhMm(obj.optString("Ikindi", "")) ?: return null
+                      val aksam = cleanHhMm(obj.optString("Aksam", "")) ?: return null
+                      val yatsi = cleanHhMm(obj.optString("Yatsi", "")) ?: return null
+
+                      listOf(
+                          "İmsak" to imsak,
+                          "Güneş" to gunes,
+                          "Öğle" to ogle,
+                          "İkindi" to ikindi,
+                          "Akşam" to aksam,
+                          "Yatsı" to yatsi
+                      )
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              private fun cleanHhMm(value: String): String? {
+                  val match = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b""").find(value.trim()) ?: return null
+                  val h = match.groupValues[1].padStart(2, '0')
+                  val m = match.groupValues[2]
+                  return "$h:$m"
+              }
+
+              private fun saveCachedTimes(ilceId: String, list: List<Pair<String, String>>) {
+                  try {
+                      val prefs = getSharedPreferences("diyanet_cache", MODE_PRIVATE)
+                      val arr = JSONArray()
+                      for ((k, v) in list) {
+                          arr.put(JSONObject().put("name", k).put("time", v))
+                      }
+                      prefs.edit().putString("times_$ilceId", arr.toString()).apply()
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun loadCachedTimes() {
+                  val ilceId = cities[currentCity] ?: "9335"
+                  val prefs = getSharedPreferences("diyanet_cache", MODE_PRIVATE)
+                  val raw = prefs.getString("times_$ilceId", null)?.trim() ?: return
+                  if (!raw.startsWith("[")) return
+
+                  try {
+                      val arr = JSONArray(raw)
+                      val loaded = mutableListOf<Pair<String, String>>()
+                      for (i in 0 until arr.length()) {
+                          val obj = arr.optJSONObject(i) ?: continue
+                          val name = obj.optString("name", "")
+                          val time = cleanHhMm(obj.optString("time", ""))
+                          if (name.isNotEmpty() && time != null) {
+                              loaded.add(name to time)
+                          }
+                      }
+                      if (loaded.size == 6) {
+                          todayTimes = loaded
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              private fun requestNeededPermissions() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                          != PackageManager.PERMISSION_GRANTED
+                      ) {
+                          ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 10)
+                      }
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                      val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                      if (!am.canScheduleExactAlarms()) {
+                          try {
+                              startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM))
+                          } catch (_: Exception) {
+                          }
+                      }
+                  }
+              }
+
+              private fun todayCalendars(): List<Pair<String, Calendar>> {
+                  val sdf = SimpleDateFormat("HH:mm", Locale.getDefault())
+                  return todayTimes.map { (name, hhmm) ->
+                      val cal = Calendar.getInstance()
+                      val d = sdf.parse(hhmm)
+                      val temp = Calendar.getInstance().apply { if (d != null) time = d }
+                      cal.set(Calendar.HOUR_OF_DAY, temp.get(Calendar.HOUR_OF_DAY))
+                      cal.set(Calendar.MINUTE, temp.get(Calendar.MINUTE))
+                      cal.set(Calendar.SECOND, 0)
+                      name to cal
+                  }
+              }
+
+              private fun getNextVakit(): Pair<String, Calendar> {
+                  val now = Calendar.getInstance()
+                  val list = todayCalendars()
+                  val next = list.firstOrNull { it.second.after(now) }
+                  return next ?: (list.first().first to (list.first().second.clone() as Calendar).apply {
+                      add(Calendar.DAY_OF_YEAR, 1)
+                  })
+              }
+
+              private fun scheduleNextAlarm() {
+                  if (!alarmEnabled) return
+                  val next = getNextVakit()
+                  scheduleExact(next.second.timeInMillis, next.first)
+              }
+
+              private fun scheduleExact(triggerAtMillis: Long, vakitName: String) {
+                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val intent = Intent(this, AlarmReceiver::class.java).apply {
+                      putExtra("VAKIT_ADI", vakitName)
+                  }
+                  val pi = PendingIntent.getBroadcast(
+                      this,
+                      2001,
+                      intent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  try {
+                      am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                  } catch (_: SecurityException) {
+                      am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
+                  }
+              }
+
+              private fun cancelAlarm() {
+                  val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  val pi = PendingIntent.getBroadcast(
+                      this,
+                      2001,
+                      Intent(this, AlarmReceiver::class.java),
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+                  am.cancel(pi)
+              }
+
+              private fun updateScreen() {
+                  binding.tvCity.text = "Şehir: $currentCity (Dokun değiştir)"
+                  val now = Calendar.getInstance()
+                  binding.tvTimesList.text = todayTimes.joinToString("\n") { (name, hhmm) ->
+                      "$name : $hhmm"
+                  }
+
+                  val next = getNextVakit()
+                  val diffSec = ((next.second.timeInMillis - now.timeInMillis) / 1000L).coerceAtLeast(0L)
+                  val h = diffSec / 3600
+                  val m = (diffSec % 3600) / 60
+                  val s = diffSec % 60
+
+                  binding.tvNextTitle.text = "Sıradaki Vakit: ${next.first}"
+                  binding.tvCountdown.text = String.format(Locale.getDefault(), "%02d:%02d:%02d", h, m, s)
+              }
+          }
+          EOF
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vakit-sayaci-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
